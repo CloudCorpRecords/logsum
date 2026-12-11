@@ -1,0 +1,10 @@
+2026-01-05T10:00:01Z INFO service started
+2026-01-05T10:00:02Z INFO listening on port 8080
+2026-01-05T10:01:10Z WARN disk usage above 80 percent
+2026-01-05T10:02:31Z ERROR failed to connect to database
+2026-01-05T10:02:33Z ERROR failed to connect to database
+2026-01-05T10:03:00Z INFO service started
+2026-01-05T10:03:05Z DEBUG cache warm complete
+2026-01-05T10:04:20Z ERROR failed to connect to database
+2026-01-05T10:05:44Z INFO service started
+plain line with no level and no timestamp

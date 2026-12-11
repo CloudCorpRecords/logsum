@@ -1,0 +1,15 @@
+lines: 10
+levels:
+  ERROR: 3
+  WARN: 1
+  INFO: 4
+  DEBUG: 1
+  NONE: 1
+first_timestamp: 2026-01-05T10:00:01Z
+last_timestamp: 2026-01-05T10:05:44Z
+top_messages:
+  3 x ERROR failed to connect to database
+  3 x INFO service started
+  1 x DEBUG cache warm complete
+  1 x INFO listening on port 8080
+  1 x WARN disk usage above 80 percent

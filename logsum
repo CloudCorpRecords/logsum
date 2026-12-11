@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# logsum - log file summarizer.
+#
+# Usage:
+#   logsum [--top N] [file ...]     summarize files (or stdin)
+#   logsum mcp                      serve the log_summary tool over MCP stdio
+#
+# Output: total line count, counts by level keyword, first and last
+# timestamps seen, and the top repeated messages (leading timestamps
+# stripped). Deterministic: LC_ALL=C ordering throughout.
+#
+# Level detection: the first whole-word, case-insensitive match in the
+# line wins, checked in the order FATAL, ERROR, WARN/WARNING, INFO,
+# DEBUG, TRACE. Lines with no level keyword count as NONE.
+#
+# Dependencies: bash, awk, sort, and jq (jq only for `mcp` mode).
+set -u
+export LC_ALL=C
+
+PROG=logsum
+
+usage() {
+  cat >&2 <<'EOF'
+logsum - log file summarizer
+
+Usage:
+  logsum [--top N] [file ...]   Summarize the given files, or stdin.
+  logsum mcp                    Serve the log_summary tool over MCP stdio.
+  logsum --help
+
+Output sections: lines, levels, first_timestamp, last_timestamp,
+top_messages.
+EOF
+}
+
+# summarize: full pipeline producing the final report on stdout.
+summarize() {
+  local top_n=$1; shift
+  local tmp summary
+  tmp=$(mktemp "${TMPDIR:-/tmp}/logsum-msg.XXXXXX") || return 1
+  summary=$(mktemp "${TMPDIR:-/tmp}/logsum-sum.XXXXXX") || { rm -f "$tmp"; return 1; }
+
+  cat "$@" | awk -v msgfile="$tmp" '
+    function is_level(tok,   t) {
+      t = tolower(tok)
+      return (t == "fatal" || t == "error" || t == "warn" || t == "warning" || \
+              t == "info" || t == "debug" || t == "trace")
+    }
+    function canon(tok,   t) {
+      t = toupper(tok)
+      if (t == "WARNING") t = "WARN"
+      return t
+    }
+    {
+      total++
+      line = $0
+      ts = ""
+      if (match(line, /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][T ][0-9][0-9]:[0-9][0-9]:[0-9][0-9](\.[0-9]+)?(Z|[+-][0-9][0-9]:?[0-9][0-9])?/)) {
+        ts = substr(line, 1, RLENGTH)
+        rest = substr(line, RLENGTH + 1)
+      } else if (match(line, /^[A-Z][a-z][a-z] [ 0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]/)) {
+        ts = substr(line, 1, RLENGTH)
+        rest = substr(line, RLENGTH + 1)
+      } else {
+        rest = line
+      }
+      if (ts != "") {
+        if (first_ts == "") first_ts = ts
+        last_ts = ts
+      }
+      lvl = "NONE"
+      n = split(rest, toks, /[^A-Za-z]+/)
+      for (i = 1; i <= n; i++) {
+        if (is_level(toks[i])) { lvl = canon(toks[i]); break }
+      }
+      levels[lvl]++
+      msg = rest
+      sub(/^[ \t]+/, "", msg)
+      sub(/[ \t]+$/, "", msg)
+      if (msg == "") msg = "(empty line)"
+      msgs[msg]++
+    }
+    END {
+      print "lines: " total + 0
+      print "levels:"
+      order = "FATAL ERROR WARN INFO DEBUG TRACE NONE"
+      m = split(order, ord, " ")
+      for (i = 1; i <= m; i++) {
+        if (levels[ord[i]] > 0) printf "  %s: %d\n", ord[i], levels[ord[i]]
+      }
+      if (first_ts != "") {
+        print "first_timestamp: " first_ts
+        print "last_timestamp: " last_ts
+      }
+      for (k in msgs) print msgs[k] "\t" k > msgfile
+    }
+  ' > "$summary"
+
+  cat "$summary"
+  echo "top_messages:"
+  sort -t "$(printf '\t')" -k1,1nr -k2,2 "$tmp" | head -n "$top_n" | \
+    while IFS="$(printf '\t')" read -r c m; do
+      printf '  %s x %s\n' "$c" "$m"
+    done
+  rm -f "$tmp" "$summary"
+}
+
+# --- MCP mode ---------------------------------------------------------------
+
+mcp_tools_list() {
+  cat <<'EOF'
+{"name":"log_summary","description":"Summarize log text: line count, counts by level, first/last timestamps, top repeated messages.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Log text to summarize."},"path":{"type":"string","description":"Path to a log file to summarize (used when text is absent)."},"top":{"type":"integer","description":"How many top messages to include (default 5)."}},"required":[]}}
+EOF
+}
+
+mcp_respond() {
+  # $1 = id json, $2 = result json
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
+}
+
+serve_mcp() {
+  command -v jq >/dev/null 2>&1 || { echo "$PROG: mcp mode needs jq" >&2; return 1; }
+  local line id method
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    method=$(printf '%s' "$line" | jq -r '.method // ""' 2>/dev/null) || continue
+    id=$(printf '%s' "$line" | jq -c '.id // null' 2>/dev/null)
+    case "$method" in
+      initialize)
+        mcp_respond "$id" '{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"logsum","version":"0.1.0"}}'
+        ;;
+      notifications/*)
+        : # no response
+        ;;
+      ping)
+        mcp_respond "$id" '{}'
+        ;;
+      tools/list)
+        mcp_respond "$id" "{\"tools\":[$(mcp_tools_list)]}"
+        ;;
+      tools/call)
+        local name text path top_n out iserr
+        name=$(printf '%s' "$line" | jq -r '.params.name // ""')
+        if [ "$name" != "log_summary" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown tool: %s"}}\n' "$id" "$name"
+          continue
+        fi
+        text=$(printf '%s' "$line" | jq -r '.params.arguments.text // ""')
+        path=$(printf '%s' "$line" | jq -r '.params.arguments.path // ""')
+        top_n=$(printf '%s' "$line" | jq -r '.params.arguments.top // 5')
+        iserr=false
+        if [ -n "$text" ]; then
+          out=$(printf '%s' "$text" | summarize "$top_n")
+        elif [ -n "$path" ]; then
+          if [ -f "$path" ]; then
+            out=$(summarize "$top_n" "$path")
+          else
+            out="no such file: $path"
+            iserr=true
+          fi
+        else
+          out="log_summary needs a text or path argument"
+          iserr=true
+        fi
+        jq -cn --arg id_present "$id" --arg text "$out" --argjson iserr "$iserr" \
+          '{jsonrpc:"2.0", id:($id_present|fromjson), result:{content:[{type:"text", text:$text}], isError:$iserr}}'
+        ;;
+      *)
+        if [ "$id" != "null" ]; then
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"method not found: %s"}}\n' "$id" "$method"
+        fi
+        ;;
+    esac
+  done
+}
+
+main() {
+  local top_n=5
+  local files=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      mcp) serve_mcp; return $? ;;
+      --top) top_n=${2:?--top needs a number}; shift 2 ;;
+      --top=*) top_n=${1#--top=}; shift ;;
+      -h|--help) usage; return 0 ;;
+      --) shift; while [ $# -gt 0 ]; do files+=("$1"); shift; done ;;
+      -) files+=("/dev/stdin"); shift ;;
+      *) files+=("$1"); shift ;;
+    esac
+  done
+  case "$top_n" in
+    ''|*[!0-9]*) echo "$PROG: --top must be a non-negative integer" >&2; return 2 ;;
+  esac
+  summarize "$top_n" "${files[@]}"
+}
+
+main "$@"
